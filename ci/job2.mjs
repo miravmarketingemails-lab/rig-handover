@@ -118,12 +118,15 @@ function findKey(value, pattern, depth = 0) {
   return null;
 }
 
-const findToken = (value) => findKey(value, /token/i);
+// This job calls the step token `step`, which the first run printed. A name holding "token" is
+// still accepted, because the pattern is cheaper than another failed run if a job differs.
+const STEP = /^step$|token/i;
+const findToken = (value) => findKey(value, STEP);
 const findReceipt = (value) => findKey(value, /receipt/i);
 
 function tokenArgName(tool) {
   const props = tool?.inputSchema?.properties ?? {};
-  return Object.keys(props).find((k) => /token/i.test(k)) ?? null;
+  return Object.keys(props).find((k) => STEP.test(k)) ?? null;
 }
 
 let token = null;
@@ -148,10 +151,12 @@ async function callTool(name, args) {
   return structured;
 }
 
+// A guessed argument name costs a whole run, so a name that the schema does not declare stops here
+// with the names it does declare.
 function argNameFor(tool, wanted) {
   const props = tool?.inputSchema?.properties ?? {};
   for (const name of wanted) if (props[name] !== undefined) return name;
-  return wanted[0];
+  throw new Error(`${tool?.name} declares ${JSON.stringify(Object.keys(props))}, none of ${JSON.stringify(wanted)}`);
 }
 
 function segmentsOf(structured) {
@@ -240,8 +245,13 @@ async function main() {
   const urlArg = argNameFor(transcribeTool, ['url', 'clip', 'audio', 'audio_url']);
   const transcribed = await callTool('transcribe', { [urlArg]: CLIP });
   const segments = segmentsOf(transcribed);
-  log(`transcribed ${segments.length} segments`);
+  log(`transcribed ${segments.length} segments; the result holds ${JSON.stringify(Object.keys(transcribed ?? {}))}`);
   if (!segments.length) die('the transcribe tool returned no segments', { transcribed });
+  if (!token) {
+    die('no step token came back from transcribe, and the next tools require one', {
+      transcribe_result: transcribed,
+    });
+  }
 
   const findings = await findFindings(segments);
   log(`found ${findings.length} findings`);
@@ -268,7 +278,7 @@ async function main() {
   const confirmed = missing.length ? await callTool('memo_search', { [queryArg]: '' }) : found;
 
   const submitTool = tools.find((t) => t.name === 'submit');
-  const bodyArg = argNameFor(submitTool, ['notes', 'text', 'body', 'content']);
+  const bodyArg = argNameFor(submitTool, ['result', 'notes', 'text', 'body', 'content']);
   const versionArg = argNameFor(submitTool, ['skillVersion', 'skill_version', 'version']);
   const result = await callTool('submit', { [bodyArg]: lines.join('\n'), [versionArg]: '1' });
   log('submit accepted');
