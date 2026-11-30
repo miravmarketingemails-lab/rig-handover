@@ -1,0 +1,40 @@
+name: two-places job 2
+
+# A push to this branch runs the job, so the workflow does not have to sit on the default branch.
+on:
+  push:
+    branches: [two-places-job-2]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  voice-to-memo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install the Anthropic SDK
+        working-directory: ci
+        run: npm install --no-save --no-package-lock @anthropic-ai/sdk@^0.74.0
+
+      - name: Run job 2
+        working-directory: ci
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          JOB2_URL: ${{ secrets.JOB2_URL }}
+          JOB2_CLIP: ${{ secrets.JOB2_CLIP }}
+        run: node job2.mjs
+
+      - name: Keep the result even when the job failed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-2-result
+          path: ci/job-2-result.json
+          if-no-files-found: warn
