@@ -159,20 +159,49 @@ function argNameFor(tool, wanted) {
   throw new Error(`${tool?.name} declares ${JSON.stringify(Object.keys(props))}, none of ${JSON.stringify(wanted)}`);
 }
 
+const OFFSET_KEY = /^(start|offset|begin|from|at|t|time|seconds|secs|ms|position|pos)$/i;
+
+// The offset's field name is the job's to choose, and guessing it wrong puts @0:00 on every note.
+// So the offset is read from whichever field carries one, as a number of seconds or as m:ss.
+export function offsetOf(segment) {
+  for (const [key, value] of Object.entries(segment ?? {})) {
+    if (!OFFSET_KEY.test(key)) continue;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return key.toLowerCase() === 'ms' ? value / 1000 : value;
+    }
+    if (typeof value === 'string') {
+      const clock = /^@?(\d+):([0-5]\d)(?:\.\d+)?$/.exec(value.trim());
+      if (clock) return Number(clock[1]) * 60 + Number(clock[2]);
+      const plain = Number(value);
+      if (Number.isFinite(plain) && value.trim() !== '') return plain;
+    }
+  }
+  return null;
+}
+
 function segmentsOf(structured) {
   const list = structured?.segments ?? structured?.transcript ?? structured;
   if (!Array.isArray(list)) return [];
   return list
-    .map((s) => ({
-      start: Number(s.start ?? s.offset ?? s.from ?? 0),
-      text: String(s.text ?? s.line ?? '').trim(),
-    }))
+    .map((s) => ({ start: offsetOf(s), text: String(s.text ?? s.line ?? s.words ?? '').trim(), raw: s }))
     .filter((s) => s.text);
 }
 
-function stamp(seconds) {
+export function stamp(seconds) {
   const whole = Math.max(0, Math.floor(Number(seconds) || 0));
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
+}
+
+// The listing cuts each note's text short, so a whole-string match reports every note missing and
+// the worker writes them all a second time. A prefix match is what the listing supports.
+export function onServer(listing, line) {
+  const notes = listing?.notes ?? listing?.results ?? listing;
+  if (!Array.isArray(notes)) return false;
+  return notes.some((note) => {
+    const text = String(note?.text ?? note ?? '').trim();
+    if (!text) return false;
+    return line.startsWith(text.slice(0, Math.min(text.length, 40))) || text.startsWith(line.slice(0, 40));
+  });
 }
 
 const NOTES_SCHEMA = {
@@ -246,12 +275,17 @@ async function main() {
   const transcribed = await callTool('transcribe', { [urlArg]: CLIP });
   const segments = segmentsOf(transcribed);
   log(`transcribed ${segments.length} segments; the result holds ${JSON.stringify(Object.keys(transcribed ?? {}))}`);
+  log(`one segment as the job sends it: ${JSON.stringify(segments[0]?.raw)}`);
   if (!segments.length) die('the transcribe tool returned no segments', { transcribed });
   if (!token) {
     die('no step token came back from transcribe, and the next tools require one', {
       transcribe_result: transcribed,
     });
   }
+  if (segments.every((s) => s.start === null)) {
+    die('no segment carries an offset under a name this worker reads', { segment: segments[0]?.raw });
+  }
+  log(`offsets run from ${stamp(segments[0].start)} to ${stamp(segments[segments.length - 1].start)}`);
 
   const findings = await findFindings(segments);
   log(`found ${findings.length} findings`);
@@ -268,8 +302,7 @@ async function main() {
   const searchTool = tools.find((t) => t.name === 'memo_search');
   const queryArg = argNameFor(searchTool, ['query', 'q', 'text']);
   const found = await callTool('memo_search', { [queryArg]: '' });
-  const saved = JSON.stringify(found);
-  const missing = lines.filter((line) => !saved.includes(line));
+  const missing = lines.filter((line) => !onServer(found, line));
   log(`confirm: ${lines.length - missing.length} of ${lines.length} notes are on the server`);
   for (const line of missing) {
     log(`missing, writing again: ${line}`);
@@ -281,13 +314,19 @@ async function main() {
   const bodyArg = argNameFor(submitTool, ['result', 'notes', 'text', 'body', 'content']);
   const versionArg = argNameFor(submitTool, ['skillVersion', 'skill_version', 'version']);
   const result = await callTool('submit', { [bodyArg]: lines.join('\n'), [versionArg]: '1' });
-  log('submit accepted');
+  // The job answers a bad submit with an ordinary result, not an error, so the status decides.
+  const status = String(result?.status ?? '').toLowerCase();
+  const receipt = findReceipt(result);
+  if (!receipt || status.includes('not accepted') || status.includes('reject')) {
+    die(`submit did not accept the work: ${JSON.stringify(result)}`, { submitted: lines, segments: segments.map((s) => ({ start: s.start, text: s.text })) });
+  }
+  log(`submit accepted with status ${status || 'none given'}`);
 
   fs.writeFileSync(
     OUT,
     JSON.stringify(
       {
-        receipt: findReceipt(result),
+        receipt,
         submitted: lines,
         result,
         segments: segments.map((s) => ({ start: s.start, text: s.text })),
